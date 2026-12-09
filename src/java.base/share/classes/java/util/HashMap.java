@@ -31,6 +31,7 @@ import java.io.ObjectInputStream;
 import java.io.Serializable;
 import java.lang.reflect.ParameterizedType;
 import java.lang.reflect.Type;
+import jdk.internal.vm.annotation.ForceInline;
 import java.util.function.BiConsumer;
 import java.util.function.BiFunction;
 import java.util.function.Consumer;
@@ -1250,6 +1251,17 @@ public class HashMap<K,V> extends AbstractMap<K,V>
                 return oldValue;
             }
         }
+        return computeIfAbsentMiss(key, mappingFunction, hash, tab, i, first, old, t, binCount);
+    }
+
+    /**
+     * miss-path split into separate method to stay below FreqInlineSize limit.
+     */
+    @ForceInline
+    private V computeIfAbsentMiss(K key, Function<? super K, ? extends V> mappingFunction,
+                                  int hash, Node<K,V>[] tab, int i,
+                                  Node<K,V> first, Node<K,V> old, TreeNode<K,V> t,
+                                  int binCount) {
         int mc = modCount;
         V v = mappingFunction.apply(key);
         if (mc != modCount) { throw new ConcurrentModificationException(); }

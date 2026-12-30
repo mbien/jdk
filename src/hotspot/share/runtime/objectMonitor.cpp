@@ -155,7 +155,7 @@ static const jlong MAX_RECHECK_INTERVAL = 1000;
 //
 //   Succession is provided for by a policy of competitive handoff.
 //   The exiting thread does _not_ grant or pass ownership to the
-//   successor thread.  (This is also referred to as "handoff succession").
+//   successor thread. (This is also referred to as "handoff succession").
 //   Instead the exiting thread releases ownership and possibly wakes
 //   a successor, so the successor can (re)compete for ownership of the lock.
 //
@@ -189,7 +189,7 @@ static const jlong MAX_RECHECK_INTERVAL = 1000;
 //
 //   Once we have formed a doubly linked list it's easy to find the
 //   successor (A), wake it up, have it remove itself, and update the
-//   tail pointer, as seen in and 3) below.
+//   tail pointer, see 3) below.
 //
 //      3)  entry_list       ->F<=>E<=>D<=>C<=>B->null
 //          entry_list_tail  ------------------^
@@ -223,7 +223,7 @@ static const jlong MAX_RECHECK_INTERVAL = 1000;
 //   remove itself) or update the tail.
 //
 // * The monitor entry list operations avoid locks, but strictly speaking
-//   they're not lock-free.  Enter is lock-free, exit is not.
+//   they're not lock-free. Enter is lock-free, exit is not.
 //   For a description of 'Methods and apparatus providing non-blocking access
 //   to a resource,' see U.S. Pat. No. 7844973.
 //
@@ -286,7 +286,6 @@ static void check_object_context() {
 }
 
 ObjectMonitor::ObjectMonitor(oop object) :
-  _metadata(0),
   _object(_oop_storage, object),
   _owner(NO_OWNER),
   _previous_owner_tid(0),
@@ -300,7 +299,8 @@ ObjectMonitor::ObjectMonitor(oop object) :
   _unmounted_vthreads(0),
   _wait_set(nullptr),
   _waiters(0),
-  _wait_set_lock(0)
+  _wait_set_lock(0),
+  _object_strong_lock(0)
 { }
 
 ObjectMonitor::~ObjectMonitor() {
@@ -344,25 +344,11 @@ void ObjectMonitor::ExitOnSuspend::operator()(JavaThread* current) {
   }
 }
 
-#define assert_mark_word_consistency()                                         \
-  assert(UseObjectMonitorTable || object()->mark() == markWord::encode(this),  \
-         "object mark must match encoded this: mark=" INTPTR_FORMAT            \
-         ", encoded this=" INTPTR_FORMAT, object()->mark().value(),            \
-         markWord::encode(this).value());
-
 // -----------------------------------------------------------------------------
 // Enter support
 
 bool ObjectMonitor::enter_is_async_deflating() {
   if (is_being_async_deflated()) {
-    if (!UseObjectMonitorTable) {
-      const oop l_object = object();
-      if (l_object != nullptr) {
-        // Attempt to restore the header/dmw to the object's header so that
-        // we only retry once if the deflater thread happens to be slow.
-        install_displaced_markword_in_object(l_object);
-      }
-    }
     return true;
   }
 
@@ -387,7 +373,7 @@ bool ObjectMonitor::try_lock_with_contention_mark(JavaThread* locking_thread, Ob
     prev_owner = try_set_owner_from(DEFLATER_MARKER, locking_thread);
     if (prev_owner == DEFLATER_MARKER) {
       // We successfully cancelled the in-progress async deflation by
-      // changing owner from DEFLATER_MARKER to current.  We now extend
+      // changing owner from DEFLATER_MARKER to current. We now extend
       // the lifetime of the contention_mark (e.g. contentions++) here
       // to prevent the deflater thread from winning the last part of
       // the 2-part async deflation protocol after the regular
@@ -489,7 +475,6 @@ bool ObjectMonitor::spin_enter(JavaThread* current) {
   if (try_spin(current)) {
     assert(has_owner(current), "must be current: owner=" INT64_FORMAT, owner_raw());
     assert(_recursions == 0, "must be 0: recursions=%zd", _recursions);
-    assert_mark_word_consistency();
     return true;
   }
 
@@ -574,6 +559,8 @@ void ObjectMonitor::enter_with_contention_mark(JavaThread* current, ObjectMonito
           // transition so no need to do it here. We will post the event there.
           current->set_contended_entered_monitor(this);
         }
+      } else {
+        java_lang_VirtualThread::set_state(current->vthread(), java_lang_VirtualThread::BLOCKING);
       }
       current->set_current_pending_monitor(nullptr);
       DEBUG_ONLY(int state = java_lang_VirtualThread::state(current->vthread()));
@@ -629,18 +616,17 @@ void ObjectMonitor::enter_with_contention_mark(JavaThread* current, ObjectMonito
   assert(_recursions == 0, "invariant");
   assert(has_owner(current), "invariant");
   assert(!has_successor(current), "invariant");
-  assert_mark_word_consistency();
 
   // The thread -- now the owner -- is back in vm mode.
   // Report the glorious news via TI,DTrace and jvmstat.
-  // The probe effect is non-trivial.  All the reportage occurs
+  // The probe effect is non-trivial. All the reportage occurs
   // while we hold the monitor, increasing the length of the critical
-  // section.  Amdahl's parallel speedup law comes vividly into play.
+  // section. Amdahl's parallel speedup law comes vividly into play.
   //
   // Another option might be to aggregate the events (thread local or
   // per-monitor aggregation) and defer reporting until a more opportune
   // time -- such as next time some thread encounters contention but has
-  // yet to acquire the lock.  While spinning that thread could
+  // yet to acquire the lock. While spinning that thread could
   // spinning we could increment JVMStat counters, etc.
 
   DTRACE_MONITOR_PROBE(contended__entered, this, object(), current);
@@ -739,11 +725,11 @@ bool ObjectMonitor::try_lock_or_add_to_entry_list(JavaThread* current, ObjectWai
       return false;
     }
 
-    // Interference - the CAS failed because _entry_list changed.  Before
+    // Interference - the CAS failed because _entry_list changed. Before
     // retrying the CAS retry taking the lock as it may now be free.
     if (try_lock(current) == TryLockResult::Success) {
-      assert(!has_successor(current), "invariant");
       assert(has_owner(current), "invariant");
+      assert(!has_successor(current), "invariant");
       node->TState = ObjectWaiter::TS_RUN;
       return true;
     }
@@ -856,12 +842,7 @@ bool ObjectMonitor::deflate_monitor(Thread* current) {
     }
   }
 
-  if (UseObjectMonitorTable) {
-    ObjectSynchronizer::deflate_monitor(obj, this);
-  } else if (obj != nullptr) {
-    // Install the old mark word if nobody else has already done it.
-    install_displaced_markword_in_object(obj);
-  }
+  ObjectSynchronizer::deflate_monitor(obj, this);
 
   if (event.should_commit()) {
     post_monitor_deflate_event(&event, obj);
@@ -872,60 +853,6 @@ bool ObjectMonitor::deflate_monitor(Thread* current) {
   return true;  // Success, ObjectMonitor has been deflated.
 }
 
-// Install the displaced mark word (dmw) of a deflating ObjectMonitor
-// into the header of the object associated with the monitor. This
-// idempotent method is called by a thread that is deflating a
-// monitor and by other threads that have detected a race with the
-// deflation process.
-void ObjectMonitor::install_displaced_markword_in_object(const oop obj) {
-  assert(!UseObjectMonitorTable, "ObjectMonitorTable has no dmw");
-  // This function must only be called when (owner == DEFLATER_MARKER
-  // && contentions <= 0), but we can't guarantee that here because
-  // those values could change when the ObjectMonitor gets moved from
-  // the global free list to a per-thread free list.
-
-  guarantee(obj != nullptr, "must be non-null");
-
-  // Separate loads in is_being_async_deflated(), which is almost always
-  // called before this function, from the load of dmw/header below.
-
-  // _contentions and dmw/header may get written by different threads.
-  // Make sure to observe them in the same order when having several observers.
-  OrderAccess::loadload_for_IRIW();
-
-  const oop l_object = object_peek();
-  if (l_object == nullptr) {
-    // ObjectMonitor's object ref has already been cleared by async
-    // deflation or GC so we're done here.
-    return;
-  }
-  assert(l_object == obj, "object=" INTPTR_FORMAT " must equal obj="
-         INTPTR_FORMAT, p2i(l_object), p2i(obj));
-
-  markWord dmw = header();
-  // The dmw has to be neutral (not null, not locked and not marked).
-  assert(dmw.is_neutral(), "must be neutral: dmw=" INTPTR_FORMAT, dmw.value());
-
-  // Install displaced mark word if the object's header still points
-  // to this ObjectMonitor. More than one racing caller to this function
-  // can rarely reach this point, but only one can win.
-  markWord res = obj->cas_set_mark(dmw, markWord::encode(this));
-  if (res != markWord::encode(this)) {
-    // This should be rare so log at the Info level when it happens.
-    log_info(monitorinflation)("install_displaced_markword_in_object: "
-                               "failed cas_set_mark: new_mark=" INTPTR_FORMAT
-                               ", old_mark=" INTPTR_FORMAT ", res=" INTPTR_FORMAT,
-                               dmw.value(), markWord::encode(this).value(),
-                               res.value());
-  }
-
-  // Note: It does not matter which thread restored the header/dmw
-  // into the object's header. The thread deflating the monitor just
-  // wanted the object's header restored and it is. The threads that
-  // detected a race with the deflation process also wanted the
-  // object's header restored before they retry their operation and
-  // because it is restored they will only retry once.
-}
 
 // Convert the fields used by is_busy() to a string that can be
 // used for diagnostic output.
@@ -953,8 +880,8 @@ bool ObjectMonitor::try_enter_fast(JavaThread* current, ObjectWaiter* current_no
 
   // Try the lock - TATAS
   if (try_lock(current) == TryLockResult::Success) {
-    assert(!has_successor(current), "invariant");
     assert(has_owner(current), "invariant");
+    assert(!has_successor(current), "invariant");
     return true;
   }
 
@@ -964,7 +891,7 @@ bool ObjectMonitor::try_enter_fast(JavaThread* current, ObjectWaiter* current_no
   //
   // If the _owner is ready but OFFPROC we could use a YieldTo()
   // operation to donate the remainder of this thread's quantum
-  // to the owner.  This has subtle but beneficial affinity
+  // to the owner. This has subtle but beneficial affinity
   // effects.
 
   if (try_spin(current)) {
@@ -974,15 +901,15 @@ bool ObjectMonitor::try_enter_fast(JavaThread* current, ObjectWaiter* current_no
   }
 
   // The Spin failed -- Enqueue and park the thread ...
-  assert(!has_successor(current), "invariant");
   assert(!has_owner(current), "invariant");
+  assert(!has_successor(current), "invariant");
 
   // Enqueue "current" on ObjectMonitor's _entry_list.
   //
   // current_node acts as a proxy for current.
   // As an aside, if were to ever rewrite the synchronization code mostly
   // in Java, WaitNodes, ObjectMonitors, and Events would become 1st-class
-  // Java objects.  This would avoid awkward lifecycle and liveness issues,
+  // Java objects. This would avoid awkward lifecycle and liveness issues,
   // as well as eliminate a subset of ABA issues.
   // TODO: eliminate ObjectWaiter and enqueue either Threads or Events.
 
@@ -995,7 +922,7 @@ bool ObjectMonitor::try_enter_fast(JavaThread* current, ObjectWaiter* current_no
   // This thread is now added to the _entry_list.
 
   // The lock might have been released while this thread was occupied queueing
-  // itself onto _entry_list.  To close the race and avoid "stranding" and
+  // itself onto _entry_list. To close the race and avoid "stranding" and
   // progress-liveness failure the caller must resample-retry _owner before parking.
   // Note the Dekker/Lamport duality: ST _entry_list; MEMBAR; LD Owner.
   // In this case the ST-MEMBAR is accomplished with CAS() in try_lock_or_add_to_entry_list.
@@ -1051,13 +978,13 @@ void ObjectMonitor::enter_internal(JavaThread* current, ObjectWaiter* current_no
     }
 
     // Try again, but just so we distinguish between futile wakeups and
-    // successful wakeups.  The following test isn't algorithmically
+    // successful wakeups. The following test isn't algorithmically
     // necessary, but it helps us maintain sensible statistics.
     if (try_lock(current) == TryLockResult::Success) {
       break;
     }
 
-    // The lock is still contested.
+    // The lock is still contended.
 
     if (!reenter_path) {
       // Assuming this is not a spurious wakeup we'll normally find _succ == current.
@@ -1070,9 +997,9 @@ void ObjectMonitor::enter_internal(JavaThread* current, ObjectWaiter* current_no
     }
 
     // We can find that we were unpark()ed and redesignated _succ while
-    // we were spinning.  That's harmless.  If we iterate and call park(),
+    // we were spinning. That's harmless. If we iterate and call park(),
     // park() will consume the event and return immediately and we'll
-    // just spin again.  This pattern can repeat, leaving _succ to simply
+    // just spin again. This pattern can repeat, leaving _succ to simply
     // spin on a CPU.
 
     if (has_successor(current)) {
@@ -1092,9 +1019,9 @@ void ObjectMonitor::enter_internal(JavaThread* current, ObjectWaiter* current_no
   // Current has acquired the lock -- Unlink current from the _entry_list.
   unlink_after_acquire(current, current_node);
   if (has_successor(current)) {
-    clear_successor();
     // Note that we don't need to do OrderAccess::fence() after clearing
     // _succ here, since we own the lock.
+    clear_successor();
   }
 
   // We've acquired ownership with CAS().
@@ -1123,6 +1050,24 @@ void ObjectMonitor::enter_internal(JavaThread* current, ObjectWaiter* current_no
   return;
 }
 
+#if INCLUDE_JFR
+static void jfr_vthread_monitor_enter_event(JavaThread* current, ObjectWaiter* node, EventJavaMonitorEnter& event) {
+  event.set_starttime(node->start_time());
+  if (event.should_commit()) {
+    // Set the anchor so that JFR can retrieve the vthread stack.
+    assert(current->last_continuation() != nullptr, "");
+    JavaFrameAnchor* anchor = current->frame_anchor();
+    anchor->set_last_Java_sp(current->last_continuation()->entry_sp());
+    anchor->set_last_Java_pc(current->last_continuation()->entry_pc());
+
+    ObjectMonitor* mon = node->monitor();
+    assert(mon != nullptr, "invariant");
+    event.commit(mon->object()->klass(), mon->previous_owner_tid(), (uintptr_t)mon);
+    current->frame_anchor()->clear();
+  }
+}
+#endif
+
 // This method is called from two places:
 // - On monitorenter contention with a null waiter.
 // - After Object.wait() times out or the target is interrupted to reenter the
@@ -1146,7 +1091,9 @@ bool ObjectMonitor::vthread_monitor_enter(JavaThread* current, ObjectWaiter* wai
 
   if (try_lock_or_add_to_entry_list(current, node)) {
     // We got the lock.
-    if (waiter == nullptr) delete node;  // for Object.wait() don't delete yet
+    if (waiter == nullptr) {
+      delete node;  // for Object.wait() don't delete yet
+    }
     dec_unmounted_vthreads();
     return true;
   }
@@ -1157,14 +1104,17 @@ bool ObjectMonitor::vthread_monitor_enter(JavaThread* current, ObjectWaiter* wai
   if (try_lock(current) == TryLockResult::Success) {
     assert(has_owner(current), "invariant");
     unlink_after_acquire(current, node);
-    if (has_successor(current)) clear_successor();
-    if (waiter == nullptr) delete node;  // for Object.wait() don't delete yet
+    if (has_successor(current)) {
+      // Note that we don't need to do OrderAccess::fence() after clearing
+      // _succ here, since we own the lock.
+      clear_successor();
+    }
+    if (waiter == nullptr) {
+      delete node;  // for Object.wait() don't delete yet
+    }
     dec_unmounted_vthreads();
     return true;
   }
-
-  assert(java_lang_VirtualThread::state(vthread) == java_lang_VirtualThread::RUNNING, "wrong state for vthread");
-  java_lang_VirtualThread::set_state(vthread, java_lang_VirtualThread::BLOCKING);
 
   // We didn't succeed in acquiring the monitor so increment _contentions and
   // save ObjectWaiter* in the vthread since we will need it when resuming execution.
@@ -1182,7 +1132,9 @@ bool ObjectMonitor::resume_operation(JavaThread* current, ObjectWaiter* node, Co
 
   if (node->is_wait() && !node->at_reenter()) {
     bool acquired_monitor = vthread_wait_reenter(current, node, cont);
-    if (acquired_monitor) return true;
+    if (acquired_monitor) {
+      return true;
+    }
   }
 
   // Retry acquiring monitor...
@@ -1196,7 +1148,9 @@ bool ObjectMonitor::resume_operation(JavaThread* current, ObjectWaiter* node, Co
   }
 
   oop vthread = current->vthread();
-  if (has_successor(current)) clear_successor();
+  if (has_successor(current)) {
+    clear_successor();
+  }
 
   // Invariant: after clearing _succ a thread *must* retry acquiring the monitor.
   OrderAccess::fence();
@@ -1217,7 +1171,11 @@ void ObjectMonitor::vthread_epilog(JavaThread* current, ObjectWaiter* node) {
   add_to_contentions(-1);
   dec_unmounted_vthreads();
 
-  if (has_successor(current)) clear_successor();
+  if (has_successor(current)) {
+    // Note that we don't need to do OrderAccess::fence() after clearing
+    // _succ here, since we own the lock.
+    clear_successor();
+  }
 
   guarantee(_recursions == 0, "invariant");
 
@@ -1230,6 +1188,13 @@ void ObjectMonitor::vthread_epilog(JavaThread* current, ObjectWaiter* node) {
       current->set_pending_interrupted_exception(true);
     }
   }
+
+#if INCLUDE_JFR
+  EventJavaMonitorEnter enter_event;
+  if (enter_event.is_enabled()) {
+    jfr_vthread_monitor_enter_event(current, node, enter_event);
+  }
+#endif
 
   unlink_after_acquire(current, node);
   delete node;
@@ -1419,7 +1384,7 @@ void ObjectMonitor::unlink_after_acquire(JavaThread* current, ObjectWaiter* curr
 // inopportune) reclamation of "this".
 //
 // We'd like to assert that: (THREAD->thread_state() != _thread_blocked) ;
-// There's one exception to the claim above, however.  enter_internal() can call
+// There's one exception to the claim above, however. enter_internal() can call
 // exit() to drop a lock if the acquirer has been externally suspended.
 // In that case exit() is called with _thread_state == _thread_blocked,
 // but the monitor's _contentions field is > 0, which inhibits reclamation.
@@ -1507,12 +1472,12 @@ void ObjectMonitor::exit(JavaThread* current, bool not_suspended) {
         w = entry_list_tail(current);
         // I'd like to write: guarantee (w->_thread != current).
         // But in practice an exiting thread may find itself on the entry_list.
-        // Let's say thread T1 calls O.wait().  Wait() enqueues T1 on O's waitset and
-        // then calls exit().  Exit release the lock by setting O._owner to null.
-        // Let's say T1 then stalls.  T2 acquires O and calls O.notify().  The
+        // Let's say thread T1 calls O.wait(). Wait() enqueues T1 on O's waitset and
+        // then calls exit(). Exit releases the lock by setting O._owner to null.
+        // Let's say T1 then stalls. T2 acquires O and calls O.notify(). The
         // notify() operation moves T1 from O's waitset to O's entry_list. T2 then
-        // release the lock "O".  T1 resumes immediately after the ST of null into
-        // _owner, above.  T1 notices that the entry_list is populated, so it
+        // releases the lock "O". T1 resumes immediately after the ST of null into
+        // _owner, above. T1 notices that the entry_list is populated, so it
         // reacquires the lock and then finds itself on the entry_list.
         // Given all that, we have to tolerate the circumstance where "w" is
         // associated with current.
@@ -1534,26 +1499,26 @@ void ObjectMonitor::exit(JavaThread* current, bool not_suspended) {
     // Normally the exiting thread is responsible for ensuring succession,
     // but if this thread observes other successors are ready or other
     // entering threads are spinning after it has stored null into _owner
-    // then it can exit without waking a successor.  The existence of
+    // then it can exit without waking a successor. The existence of
     // spinners or ready successors guarantees proper succession (liveness).
-    // Responsibility passes to the ready or running successors.  The exiting
-    // thread delegates the duty.  More precisely, if a successor already
+    // Responsibility passes to the ready or running successors. The exiting
+    // thread delegates the duty. More precisely, if a successor already
     // exists this thread is absolved of the responsibility of waking
     // (unparking) one.
 
     // The _succ variable is critical to reducing futile wakeup frequency.
     // _succ identifies the "heir presumptive" thread that has been made
-    // ready (unparked) but that has not yet run.  We need only one such
+    // ready (unparked) but that has not yet run. We need only one such
     // successor thread to guarantee progress.
     // See http://www.usenix.org/events/jvm01/full_papers/dice/dice.pdf
     // section 3.3 "Futile Wakeup Throttling" for details.
     //
-    // Note that spinners in Enter() also set _succ non-null.
-    // In the current implementation spinners opportunistically set
+    // Note that spinners in enter(), try_enter_fast() and enter_internal() also
+    // set _succ non-null. In the current implementation spinners opportunistically set
     // _succ so that exiting threads might avoid waking a successor.
     // Which means that the exiting thread could exit immediately without
     // waking a successor, if it observes a successor after it has dropped
-    // the lock.  Note that the dropped lock needs to become visible to the
+    // the lock. Note that the dropped lock needs to become visible to the
     // spinner.
 
     if (_entry_list == nullptr || has_successor()) {
@@ -1579,22 +1544,30 @@ void ObjectMonitor::exit_epilog(JavaThread* current, ObjectWaiter* Wakee) {
   assert(has_owner(current), "invariant");
 
   // Exit protocol:
-  // 1. ST _succ = wakee
-  // 2. membar #loadstore|#storestore;
-  // 2. ST _owner = nullptr
-  // 3. unpark(wakee)
+  // 1. retain usage of wakee's park event
+  // 2. ST _succ = wakee
+  // 3. membar #loadstore|#storestore;
+  // 4. ST _owner = nullptr
+  // 5. unpark(wakee)
+  // 6. drop usage of wakee's park event
+  //
+  // Note that 1 and 6 are not needed for virtual threads, since they use
+  // a shared immortal ParkEvent.
 
   oop vthread = nullptr;
   ParkEvent * Trigger;
   if (!Wakee->is_vthread()) {
     JavaThread* t = Wakee->thread();
     assert(t != nullptr, "");
-    Trigger = t->_ParkEvent;
+    // Make sure we keep the park event alive (retain usage) until
+    // after we unpark a platform thread.
+    Trigger = t->_ParkEvent->retain_usage();
     set_successor(t);
   } else {
     assert_not_at_safepoint();
     vthread = Wakee->vthread();
     assert(vthread != nullptr, "");
+    // The vthread park event is shared and immortal, so no need to retain its usage.
     Trigger = ObjectMonitor::vthread_unparker_ParkEvent();
     set_successor(vthread);
   }
@@ -1612,10 +1585,12 @@ void ObjectMonitor::exit_epilog(JavaThread* current, ObjectWaiter* Wakee) {
   DTRACE_MONITOR_PROBE(contended__exit, this, object(), current);
 
   if (vthread == nullptr) {
-    // Platform thread case.
-    Trigger->unpark();
+    // Unpark a platform thread. Dropping the usage means that we no
+    // longer need to keep the park event live.
+    Trigger->unpark_and_drop_usage();
   } else if (java_lang_VirtualThread::set_onWaitingList(vthread, vthread_list_head())) {
-    // Virtual thread case.
+    // Unpark a virtual thread. No need to drop the usage, since the
+    // park event for virtual threads is immortal.
     Trigger->unpark();
   }
 }
@@ -1683,28 +1658,33 @@ static void post_monitor_wait_event(EventJavaMonitorWait* event,
 }
 
 static void vthread_monitor_waited_event(JavaThread* current, ObjectWaiter* node, ContinuationWrapper& cont, EventJavaMonitorWait* event, jboolean timed_out) {
-  // Since we might safepoint set the anchor so that the stack can we walked.
+  // Set the anchor so that the stack is walkable in case of a safepoint,
+  // and also to allow JFR/JVMTI to retrieve the vthread stack.
   assert(current->last_continuation() != nullptr, "");
   JavaFrameAnchor* anchor = current->frame_anchor();
   anchor->set_last_Java_sp(current->last_continuation()->entry_sp());
   anchor->set_last_Java_pc(current->last_continuation()->entry_pc());
 
-  ContinuationWrapper::SafepointOp so(current, cont);
+#if INCLUDE_JFR
+  event->set_starttime(node->start_time());
+  if (event->should_commit()) {
+    jlong timeout = java_lang_VirtualThread::timeout(current->vthread());
+    post_monitor_wait_event(event, node->_monitor, node->_notifier_tid, timeout, timed_out);
+  }
+#endif
 
-  JRT_BLOCK
-    if (event->should_commit()) {
-      long timeout = java_lang_VirtualThread::timeout(current->vthread());
-      post_monitor_wait_event(event, node->_monitor, node->_notifier_tid, timeout, timed_out);
-    }
-    if (JvmtiExport::should_post_monitor_waited()) {
+  if (JvmtiExport::should_post_monitor_waited() && node->_interruptible) {
+    ContinuationWrapper::SafepointOp so(current, cont);
+    JRT_BLOCK
       // We mark this call in case of an upcall to Java while posting the event.
       // If somebody walks the stack in that case, processing the enterSpecial
       // frame should not include processing callee arguments since there is no
       // actual callee (see nmethod::preserve_callee_argument_oops()).
       ThreadOnMonitorWaitedEvent tmwe(current);
       JvmtiExport::vthread_post_monitor_waited(current, node->_monitor, timed_out);
-    }
-  JRT_BLOCK_END
+    JRT_BLOCK_END
+  }
+
   current->frame_anchor()->clear();
 }
 
@@ -1730,7 +1710,7 @@ void ObjectMonitor::wait(jlong millis, bool interruptible, TRAPS) {
     if (JvmtiExport::should_post_monitor_wait()) {
       JvmtiExport::post_monitor_wait(current, object(), millis);
     }
-    // post monitor waited event.  Note that this is past-tense, we are done waiting.
+    // post monitor waited event. Note that this is past-tense, we are done waiting.
     if (JvmtiExport::should_post_monitor_waited()) {
       // Note: 'false' parameter is passed here because the
       // wait was not timed out due to thread interrupt.
@@ -1791,9 +1771,9 @@ void ObjectMonitor::wait(jlong millis, bool interruptible, TRAPS) {
 
   // Enter the waiting queue, which is a circular doubly linked list in this case
   // but it could be a priority queue or any data structure.
-  // _wait_set_lock protects the wait queue.  Normally the wait queue is accessed only
+  // _wait_set_lock protects the wait queue. Normally the wait queue is accessed only
   // by the owner of the monitor *except* in the case where park()
-  // returns because of a timeout of interrupt.  Contention is exceptionally rare
+  // returns because of a timeout of interrupt. Contention is exceptionally rare
   // so we use a simple spin-lock instead of a heavier-weight blocking lock.
 
   {
@@ -1850,7 +1830,7 @@ void ObjectMonitor::wait(jlong millis, bool interruptible, TRAPS) {
     // written by the is thread. (perhaps the fetch might even be satisfied
     // by a look-aside into the processor's own store buffer, although given
     // the length of the code path between the prior ST and this load that's
-    // highly unlikely).  If the following LD fetches a stale TS_WAIT value
+    // highly unlikely). If the following LD fetches a stale TS_WAIT value
     // then we'll acquire the lock and then re-fetch a fresh TState value.
     // That is, we fail toward safety.
 
@@ -1868,7 +1848,12 @@ void ObjectMonitor::wait(jlong millis, bool interruptible, TRAPS) {
     // No other threads will asynchronously modify TState.
     guarantee(node.TState != ObjectWaiter::TS_WAIT, "invariant");
     OrderAccess::loadload();
-    if (has_successor(current)) clear_successor();
+    if (has_successor(current)) {
+      clear_successor();
+      // Note that we do not need a fence here, as, regardless of the path taken,
+      // there is a fence either in ThreadBlockInVM's destructor or
+      // right after a call to post_monitor_wait_event().
+    }
 
     // Reentry phase -- reacquire the monitor.
     // re-enter contended monitor after object.wait().
@@ -1877,24 +1862,23 @@ void ObjectMonitor::wait(jlong millis, bool interruptible, TRAPS) {
     // although the raw address of the object may have changed.
     // (Don't cache naked oops over safepoints, of course).
 
-    // Post monitor waited event. Note that this is past-tense, we are done waiting.
-    // An event could have been enabled after notification, in this case
-    // a thread will have TS_ENTER state and posting the event may hit a suspension point.
-    // From a debugging perspective, it is more important to have no missing events.
-    if (interruptible && JvmtiExport::should_post_monitor_waited() && node.TState != ObjectWaiter::TS_ENTER) {
+    // When the thread is not on the _entry_list, the re-enter path does not have a suspension point if
+    // there is no contention, so we need to check for suspension now.
+    if (interruptible && node.TState != ObjectWaiter::TS_ENTER) {
 
       // Process suspend requests now if any, before posting the event.
       {
         ThreadBlockInVM tbvm(current, true);
       }
-      // Re-check the condition as the monitor waited events can be disabled whilst thread was suspended.
+
+      // Post monitor waited event. Note that this is past-tense, we are done waiting.
       if (JvmtiExport::should_post_monitor_waited()) {
         JvmtiExport::post_monitor_waited(current, this, ret == OS_TIMEOUT);
       }
     }
 
     if (wait_event.should_commit()) {
-      post_monitor_wait_event(&wait_event, this, node._notifier_tid, millis, ret == OS_TIMEOUT);
+      JFR_ONLY(post_monitor_wait_event(&wait_event, this, node._notifier_tid, millis, ret == OS_TIMEOUT);)
     }
 
     OrderAccess::fence();
@@ -1957,7 +1941,6 @@ void ObjectMonitor::wait(jlong millis, bool interruptible, TRAPS) {
   // Verify a few postconditions
   assert(has_owner(current), "invariant");
   assert(!has_successor(current), "invariant");
-  assert_mark_word_consistency();
 
   if (ce != nullptr && ce->is_virtual_thread()) {
     current->post_vthread_pinned_event(&vthread_pinned_event, "Object.wait", result);
@@ -1987,7 +1970,7 @@ bool ObjectMonitor::notify_internal(JavaThread* current) {
   ObjectWaiter* iterator = dequeue_waiter();
   if (iterator != nullptr) {
     guarantee(iterator->TState == ObjectWaiter::TS_WAIT, "invariant");
-    iterator->_notifier_tid = JFR_THREAD_ID(current);
+    JFR_ONLY(iterator->_notifier_tid = JFR_THREAD_ID(current);)
     did_notify = true;
 
     if (iterator->is_vthread()) {
@@ -2046,11 +2029,11 @@ bool ObjectMonitor::notify_internal(JavaThread* current) {
       }
     }
 
-    // _wait_set_lock protects the wait queue, not the entry_list.  We could
+    // _wait_set_lock protects the wait queue, not the entry_list. We could
     // move the add-to-entry_list operation, above, outside the critical section
-    // protected by _wait_set_lock.  In practice that's not useful.  With the
+    // protected by _wait_set_lock. In practice that's not useful. With the
     // exception of wait() timeouts and interrupts the monitor owner
-    // is the only thread that grabs _wait_set_lock.  There's almost no contention
+    // is the only thread that grabs _wait_set_lock. There's almost no contention
     // on _wait_set_lock so it's not profitable to reduce the length of the
     // critical section.
   }
@@ -2151,9 +2134,9 @@ void ObjectMonitor::vthread_wait(JavaThread* current, jlong millis, bool interru
 
   // Enter the waiting queue, which is a circular doubly linked list in this case
   // but it could be a priority queue or any data structure.
-  // _wait_set_lock protects the wait queue.  Normally the wait queue is accessed only
+  // _wait_set_lock protects the wait queue. Normally the wait queue is accessed only
   // by the owner of the monitor *except* in the case where park()
-  // returns because of a timeout or interrupt.  Contention is exceptionally rare
+  // returns because of a timeout or interrupt. Contention is exceptionally rare
   // so we use a simple spin-lock instead of a heavier-weight blocking lock.
 
   {
@@ -2197,10 +2180,9 @@ bool ObjectMonitor::vthread_wait_reenter(JavaThread* current, ObjectWaiter* node
          node->getTStateName(state));
   node->_interrupted = node->_interruptible && !was_notified && current->is_interrupted(false);
 
-  // Post JFR and JVMTI events. If non-interruptible we are in
-  // ObjectLocker case so we don't post anything.
+  // Post JFR and JVMTI events. If non-interruptible we are in ObjectLocker case so no JVMTI events.
   EventJavaMonitorWait wait_event;
-  if (node->_interruptible && (wait_event.should_commit() || JvmtiExport::should_post_monitor_waited())) {
+  if (wait_event.is_enabled() || (node->_interruptible && JvmtiExport::should_post_monitor_waited())) {
     vthread_monitor_waited_event(current, node, cont, &wait_event, !was_notified && !node->_interrupted);
   }
 
@@ -2231,6 +2213,7 @@ bool ObjectMonitor::vthread_wait_reenter(JavaThread* current, ObjectWaiter* node
     // Already moved to _entry_list by notifier, so just add to contentions.
     add_to_contentions(1);
   }
+  JFR_ONLY(node->set_start_time()); // reset time for enter event
   return false;
 }
 
@@ -2243,25 +2226,25 @@ bool ObjectMonitor::vthread_wait_reenter(JavaThread* current, ObjectWaiter* node
 // algorithm.
 //
 // Broadly, we can fix the spin frequency -- that is, the % of contended lock
-// acquisition attempts where we opt to spin --  at 100% and vary the spin count
+// acquisition attempts where we opt to spin -- at 100% and vary the spin count
 // (duration) or we can fix the count at approximately the duration of
-// a context switch and vary the frequency.   Of course we could also
+// a context switch and vary the frequency. Of course we could also
 // vary both satisfying K == Frequency * Duration, where K is adaptive by monitor.
 // For a description of 'Adaptive spin-then-block mutual exclusion in
 // multi-threaded processing,' see U.S. Pat. No. 8046758.
 //
 // This implementation varies the duration "D", where D varies with
 // the success rate of recent spin attempts. (D is capped at approximately
-// length of a round-trip context switch).  The success rate for recent
+// length of a round-trip context switch). The success rate for recent
 // spin attempts is a good predictor of the success rate of future spin
-// attempts.  The mechanism adapts automatically to varying critical
+// attempts. The mechanism adapts automatically to varying critical
 // section length (lock modality), system load and degree of parallelism.
 // D is maintained per-monitor in _SpinDuration and is initialized
-// optimistically.  Spin frequency is fixed at 100%.
+// optimistically. Spin frequency is fixed at 100%.
 //
 // Note that _SpinDuration is volatile, but we update it without locks
-// or atomics.  The code is designed so that _SpinDuration stays within
-// a reasonable range even in the presence of races.  The arithmetic
+// or atomics. The code is designed so that _SpinDuration stays within
+// a reasonable range even in the presence of races. The arithmetic
 // operations on _SpinDuration are closed over the domain of legal values,
 // so at worst a race will install and older but still legal value.
 // At the very worst this introduces some apparent non-determinism.
@@ -2269,28 +2252,28 @@ bool ObjectMonitor::vthread_wait_reenter(JavaThread* current, ObjectWaiter* node
 // count are relatively short, even in the worst case, the effect is harmless.
 //
 // Care must be taken that a low "D" value does not become an
-// an absorbing state.  Transient spinning failures -- when spinning
+// an absorbing state. Transient spinning failures -- when spinning
 // is overall profitable -- should not cause the system to converge
-// on low "D" values.  We want spinning to be stable and predictable
+// on low "D" values. We want spinning to be stable and predictable
 // and fairly responsive to change and at the same time we don't want
 // it to oscillate, become metastable, be "too" non-deterministic,
 // or converge on or enter undesirable stable absorbing states.
 //
 // We implement a feedback-based control system -- using past behavior
-// to predict future behavior.  We face two issues: (a) if the
+// to predict future behavior. We face two issues: (a) if the
 // input signal is random then the spin predictor won't provide optimal
 // results, and (b) if the signal frequency is too high then the control
 // system, which has some natural response lag, will "chase" the signal.
-// (b) can arise from multimodal lock hold times.  Transient preemption
+// (b) can arise from multimodal lock hold times. Transient preemption
 // can also result in apparent bimodal lock hold times.
 // Although sub-optimal, neither condition is particularly harmful, as
 // in the worst-case we'll spin when we shouldn't or vice-versa.
 // The maximum spin duration is rather short so the failure modes aren't bad.
 // To be conservative, I've tuned the gain in system to bias toward
-// _not spinning.  Relatedly, the system can sometimes enter a mode where it
-// "rings" or oscillates between spinning and not spinning.  This happens
+// _not spinning. Relatedly, the system can sometimes enter a mode where it
+// "rings" or oscillates between spinning and not spinning. This happens
 // when spinning is just on the cusp of profitability, however, so the
-// situation is not dire.  The state is benign -- there's no need to add
+// situation is not dire. The state is benign -- there's no need to add
 // hysteresis control to damp the transition rate between spinning and
 // not spinning.
 
@@ -2322,7 +2305,9 @@ inline static int adjust_down(int spin_duration) {
     // Consider an AIMD scheme like: x -= (x >> 3) + 100
     // This is globally sample and tends to damp the response.
     x -= Knob_Penalty;
-    if (x < 0) { x = 0; }
+    if (x < 0) {
+      x = 0;
+    }
     return x;
   } else {
     return spin_duration;
@@ -2348,7 +2333,7 @@ bool ObjectMonitor::short_fixed_spin(JavaThread* current, int spin_count, bool a
 // Spinning: Fixed frequency (100%), vary duration
 bool ObjectMonitor::try_spin(JavaThread* current) {
 
-  // Dumb, brutal spin.  Good for comparative measurements against adaptive spinning.
+  // Dumb, brutal spin. Good for comparative measurements against adaptive spinning.
   int knob_fixed_spin = Knob_FixedSpin;  // 0 (don't spin: default), 2000 good test
   if (knob_fixed_spin > 0) {
     return short_fixed_spin(current, knob_fixed_spin, false);
@@ -2357,7 +2342,7 @@ bool ObjectMonitor::try_spin(JavaThread* current) {
   // Admission control - verify preconditions for spinning
   //
   // We always spin a little bit, just to prevent _SpinDuration == 0 from
-  // becoming an absorbing state.  Put another way, we spin briefly to
+  // becoming an absorbing state. Put another way, we spin briefly to
   // sample, just in case the system load, parallelism, contention, or lock
   // modality changed.
 
@@ -2369,7 +2354,7 @@ bool ObjectMonitor::try_spin(JavaThread* current) {
   //
   // Consider the following alternative:
   // Periodically set _SpinDuration = _SpinLimit and try a long/full
-  // spin attempt.  "Periodically" might mean after a tally of
+  // spin attempt. "Periodically" might mean after a tally of
   // the # of failed spin attempts (or iterations) reaches some threshold.
   // This takes us into the realm of 1-out-of-N spinning, where we
   // hold the duration constant but vary the frequency.
@@ -2416,9 +2401,9 @@ bool ObjectMonitor::try_spin(JavaThread* current) {
     // If this thread observes the monitor transition or flicker
     // from locked to unlocked to locked, then the odds that this
     // thread will acquire the lock in this spin attempt go down
-    // considerably.  The same argument applies if the CAS fails
+    // considerably. The same argument applies if the CAS fails
     // or if we observe _owner change from one non-null value to
-    // another non-null value.   In such cases we might abort
+    // another non-null value. In such cases we might abort
     // the spin without prejudice or apply a "penalty" to the
     // spin count-down variable "ctr", reducing it by 100, say.
 
@@ -2429,6 +2414,8 @@ bool ObjectMonitor::try_spin(JavaThread* current) {
         // The CAS succeeded -- this thread acquired ownership
         // Take care of some bookkeeping to exit spin state.
         if (has_successor(current)) {
+          // Note that we don't need to do OrderAccess::fence() after clearing
+          // _succ here, since we own the lock.
           clear_successor();
         }
 
@@ -2470,7 +2457,7 @@ bool ObjectMonitor::try_spin(JavaThread* current) {
   if (has_successor(current)) {
     clear_successor();
     // Invariant: after setting succ=null a contending thread
-    // must recheck-retry _owner before parking.  This usually happens
+    // must recheck-retry _owner before parking. This usually happens
     // in the normal usage of try_spin(), but it's safest
     // to make try_spin() as foolproof as possible.
     OrderAccess::fence();
@@ -2491,7 +2478,7 @@ ObjectWaiter::ObjectWaiter(JavaThread* current)
     _prev(nullptr),
     _thread(current),
     _monitor(nullptr),
-    _notifier_tid(0),
+    JFR_ONLY(_notifier_tid(0) COMMA)
     _recursions(0),
     TState(TS_RUN),
     _is_wait(false),
@@ -2522,6 +2509,7 @@ ObjectWaiter::ObjectWaiter(oop vthread, ObjectMonitor* mon) : ObjectWaiter(nullp
   assert(oopDesc::is_oop(vthread), "");
   _vthread = OopHandle(JavaThread::thread_oop_storage(), vthread);
   _monitor = mon;
+  JFR_ONLY(this->set_start_time());
 }
 
 ObjectWaiter::~ObjectWaiter() {
@@ -2622,7 +2610,7 @@ void ObjectMonitor::Initialize() {
 // We can't call this during Initialize() because BarrierSet needs to be set.
 void ObjectMonitor::Initialize2() {
   _vthread_list_head = OopHandle(JavaThread::thread_oop_storage(), nullptr);
-  _vthread_unparker_ParkEvent = ParkEvent::Allocate(nullptr);
+  _vthread_unparker_ParkEvent = new ParkEvent();
 }
 
 void ObjectMonitor::print_on(outputStream* st) const {
@@ -2638,16 +2626,10 @@ void ObjectMonitor::print() const { print_on(tty); }
 // Print the ObjectMonitor like a debugger would:
 //
 // (ObjectMonitor) 0x00007fdfb6012e40 = {
-//   _metadata = 0x0000000000000001
 //   _object = 0x000000070ff45fd0
-//   _pad_buf0 = {
-//     [0] = '\0'
-//     ...
-//     [43] = '\0'
-//   }
 //   _owner = 0x0000000000000000
 //   _previous_owner_tid = 0
-//   _pad_buf1 = {
+//   _pad_buf0 = {
 //     [0] = '\0'
 //     ...
 //     [47] = '\0'
@@ -2666,19 +2648,13 @@ void ObjectMonitor::print() const { print_on(tty); }
 //
 void ObjectMonitor::print_debug_style_on(outputStream* st) const {
   st->print_cr("(ObjectMonitor*) " INTPTR_FORMAT " = {", p2i(this));
-  st->print_cr("  _metadata = " INTPTR_FORMAT, _metadata);
   st->print_cr("  _object = " INTPTR_FORMAT, p2i(object_peek()));
+  st->print_cr("  _owner = " INT64_FORMAT, owner_raw());
+  st->print_cr("  _previous_owner_tid = " UINT64_FORMAT, _previous_owner_tid);
   st->print_cr("  _pad_buf0 = {");
   st->print_cr("    [0] = '\\0'");
   st->print_cr("    ...");
   st->print_cr("    [%d] = '\\0'", (int)sizeof(_pad_buf0) - 1);
-  st->print_cr("  }");
-  st->print_cr("  _owner = " INT64_FORMAT, owner_raw());
-  st->print_cr("  _previous_owner_tid = " UINT64_FORMAT, _previous_owner_tid);
-  st->print_cr("  _pad_buf1 = {");
-  st->print_cr("    [0] = '\\0'");
-  st->print_cr("    ...");
-  st->print_cr("    [%d] = '\\0'", (int)sizeof(_pad_buf1) - 1);
   st->print_cr("  }");
   st->print_cr("  _next_om = " INTPTR_FORMAT, p2i(next_om()));
   st->print_cr("  _recursions = %zd", _recursions);

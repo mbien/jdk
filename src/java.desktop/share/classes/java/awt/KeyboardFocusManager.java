@@ -2267,8 +2267,7 @@ public abstract class KeyboardFocusManager
                     if (highPriorityEvents) {
                         SunToolkit.postPriorityEvent(currentFocusOwnerEvent);
                     } else {
-                        SunToolkit.postEvent(currentFocusOwner.appContext,
-                                currentFocusOwnerEvent);
+                        SunToolkit.postEvent(currentFocusOwnerEvent);
                     }
                 }
                 FocusEvent newFocusOwnerEvent =
@@ -2277,8 +2276,7 @@ public abstract class KeyboardFocusManager
                 if (highPriorityEvents) {
                     SunToolkit.postPriorityEvent(newFocusOwnerEvent);
                 } else {
-                    SunToolkit.postEvent(descendant.appContext,
-                            newFocusOwnerEvent);
+                    SunToolkit.postEvent(newFocusOwnerEvent);
                 }
 
                 if (focusLog.isLoggable(PlatformLogger.Level.FINEST))
